@@ -1,0 +1,20 @@
+{
+  "name": "glance-bar",
+  "version": "0.1.1",
+  "description": "Tiny menu-bar app that shows your Claude Code usage and limits. Unofficial.",
+  "bin": {
+    "glance-bar": "bin/glance.js",
+    "glance": "bin/glance.js"
+  },
+  "files": ["bin", "README.md"],
+  "engines": { "node": ">=18" },
+  "os": ["darwin", "win32", "linux"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashishlal2003/glance.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/ashishlal2003/glance",
+  "keywords": ["claude", "claude-code", "menu-bar", "usage", "tauri", "macos"]
+}
