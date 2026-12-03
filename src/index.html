@@ -84,13 +84,16 @@
       <span class="t">${fmt(m.input + m.cache_read + m.cache_write)} in · ${fmt(m.output)} out</span></div>
       <div class="c">${m.cost == null ? 'price n/a' : usd(m.cost)}</div></div>`).join('') || '<div class="hint">No Claude Code activity in this period</div>';
     const l = data.limits;
+    const ago = s => s < 90 ? 'just now' : Math.round(s / 60) + ' min ago';
     $('limits').innerHTML = l.available
-      ? `<div style="display:flex;flex-direction:column;gap:12px">${bar('Session (5h)', l.session)}${bar('Weekly', l.week)}</div>`
+      ? `<div style="display:flex;flex-direction:column;gap:12px">${bar('Session (5h)', l.session)}${bar('Weekly', l.week)}${l.stale ? `<div class="hint">Anthropic is rate-limiting lookups. Showing numbers from ${ago(l.age_secs)}.</div>` : ''}</div>`
       : `<div class="nolimit">${l.reason === 'expired'
           ? 'Your Claude Code login has expired.<br>Run <code>claude</code> once in a terminal to refresh it.'
-          : l.reason === 'error'
-            ? "Couldn't reach Anthropic for your limits.<br>Check your connection."
-            : 'Session &amp; weekly limits need a Claude Code CLI login.<br>Run <code>claude login</code> in a terminal.'}</div>`;
+          : l.reason === 'rate_limited'
+            ? 'Anthropic is rate-limiting usage lookups.<br>Glance will try again in a few minutes.'
+            : l.reason === 'error'
+              ? "Couldn't reach Anthropic for your limits.<br>Check your connection."
+              : 'Session &amp; weekly limits need a Claude Code CLI login.<br>Run <code>claude login</code> in a terminal.'}</div>`;
     fit();
   }
   let name = null, nameTry = 0;

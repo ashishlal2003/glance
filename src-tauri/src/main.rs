@@ -326,7 +326,6 @@ fn get_usage() -> Usage {
 }
 
 // ---------- real limits: only when a Claude Code CLI login exists ----------
-static LIMITS_CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
 
 /// Claude Code CLI credentials: (access token, expiry in unix ms).
 fn read_cli_creds() -> Option<(String, Option<i64>)> {
@@ -351,10 +350,10 @@ fn read_cli_token() -> Option<String> {
     read_cli_creds().map(|c| c.0)
 }
 
-fn fetch_json(token: &str, url: &str) -> Option<Value> {
+fn fetch_json(token: &str, url: &str) -> Option<(u16, Value)> {
     // token goes to curl via stdin config so it never appears in the process list
     let mut child = Command::new("curl")
-        .args(["-s", "-m", "10", "--config", "-", url])
+        .args(["-s", "-m", "10", "-w", "\n%{http_code}", "--config", "-", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -366,10 +365,12 @@ fn fetch_json(token: &str, url: &str) -> Option<Value> {
     );
     child.stdin.take()?.write_all(cfg.as_bytes()).ok()?;
     let out = child.wait_with_output().ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (body, code) = text.rsplit_once('\n')?;
+    let code: u16 = code.trim().parse().ok()?;
+    Some((code, serde_json::from_str(body).unwrap_or(Value::Null)))
 }
 
-/// Greeting name comes from the Claude account itself (None if the account has no name set).
 #[tauri::command]
 fn fit_height(app: AppHandle, height: f64) {
     if let Some(w) = app.get_webview_window("main") {
@@ -377,30 +378,51 @@ fn fit_height(app: AppHandle, height: f64) {
     }
 }
 
+static NAME_CACHE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Greeting name comes from the Claude account itself (None if the account has no name set).
+/// Cached once found, so we don't keep hitting the API.
 #[tauri::command]
 fn get_name() -> Option<String> {
+    if let Some(n) = NAME_CACHE.lock().unwrap().clone() {
+        return Some(n);
+    }
     let token = read_cli_token()?;
-    let d = fetch_json(&token, "https://api.anthropic.com/api/oauth/profile")?;
+    let (code, d) = fetch_json(&token, "https://api.anthropic.com/api/oauth/profile")?;
+    if code != 200 {
+        return None;
+    }
     let a = &d["account"];
     let full = a["display_name"].as_str().filter(|s| !s.trim().is_empty())
         .or_else(|| a["full_name"].as_str().filter(|s| !s.trim().is_empty()))?;
-    full.split_whitespace().next().map(String::from)
+    let first = full.split_whitespace().next().map(String::from)?;
+    *NAME_CACHE.lock().unwrap() = Some(first.clone());
+    Some(first)
 }
 
-fn compute_limits() -> Value {
-    let Some((token, expires_at)) = read_cli_creds() else {
-        return json!({ "available": false, "reason": "no_login" });
-    };
+enum LimitsFail {
+    NoLogin,
+    Expired,
+    RateLimited,
+    Error,
+}
+
+fn compute_limits() -> Result<Value, LimitsFail> {
+    let (token, expires_at) = read_cli_creds().ok_or(LimitsFail::NoLogin)?;
     // Claude Code tokens last ~8h and are only refreshed when the CLI runs. We never refresh
     // them ourselves (that could invalidate the CLI's own login), so just say so.
     if let Some(exp) = expires_at {
         if Utc::now().timestamp_millis() >= exp {
-            return json!({ "available": false, "reason": "expired" });
+            return Err(LimitsFail::Expired);
         }
     }
-    let Some(d) = fetch_json(&token, "https://api.anthropic.com/api/oauth/usage") else {
-        return json!({ "available": false, "reason": "error" });
-    };
+    let (code, d) = fetch_json(&token, "https://api.anthropic.com/api/oauth/usage").ok_or(LimitsFail::Error)?;
+    match code {
+        200 => {}
+        429 => return Err(LimitsFail::RateLimited),
+        401 | 403 => return Err(LimitsFail::Expired),
+        _ => return Err(LimitsFail::Error),
+    }
     let pick = |k: &str| -> Option<Value> {
         let x = d.get(k)?;
         let pct = x.get("utilization_precise").and_then(|v| v.as_f64()).or_else(|| x.get("utilization")?.as_f64())?;
@@ -408,25 +430,59 @@ fn compute_limits() -> Value {
     };
     let (session, week) = (pick("five_hour"), pick("seven_day"));
     if session.is_none() && week.is_none() {
-        // e.g. an auth error body from the API
-        return json!({ "available": false, "reason": "expired" });
+        return Err(LimitsFail::Error);
     }
-    json!({ "available": true, "session": session, "week": week })
+    Ok(json!({ "available": true, "session": session, "week": week }))
+}
+
+static LIMITS_CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+static LAST_GOOD: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+static BACKOFF_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Last good numbers marked stale (so the UI can say how old they are), or a plain failure.
+fn stale_or_fail(reason: &str) -> Value {
+    match LAST_GOOD.lock().unwrap().as_ref() {
+        Some((t, v)) => {
+            let mut v = v.clone();
+            v["stale"] = json!(true);
+            v["age_secs"] = json!(t.elapsed().as_secs());
+            v["reason"] = json!(reason);
+            v
+        }
+        None => json!({ "available": false, "reason": reason }),
+    }
 }
 
 #[tauri::command]
 fn get_limits() -> Value {
+    // The usage endpoint rate-limits aggressively. Ask rarely, back off on 429, and keep the
+    // last good numbers around so a hiccup never blanks the display.
+    if let Some(until) = *BACKOFF_UNTIL.lock().unwrap() {
+        if Instant::now() < until {
+            return stale_or_fail("rate_limited");
+        }
+    }
     if let Some((t, v)) = LIMITS_CACHE.lock().unwrap().as_ref() {
-        if t.elapsed() < StdDuration::from_secs(60) {
+        let ok = v["available"].as_bool().unwrap_or(false) && !v["stale"].as_bool().unwrap_or(false);
+        let ttl = if ok { 120 } else { 15 };
+        if t.elapsed() < StdDuration::from_secs(ttl) {
             return v.clone();
         }
     }
-    let result = compute_limits();
-    // Keep a good result for the full minute; cache a failure for only ~2s so the next
-    // attempt (e.g. right after launch, before the network is up) can succeed.
-    let ok = result["available"].as_bool().unwrap_or(false);
-    let stamp = if ok { Instant::now() } else { Instant::now() - StdDuration::from_secs(58) };
-    *LIMITS_CACHE.lock().unwrap() = Some((stamp, result.clone()));
+    let result = match compute_limits() {
+        Ok(v) => {
+            *LAST_GOOD.lock().unwrap() = Some((Instant::now(), v.clone()));
+            v
+        }
+        Err(LimitsFail::RateLimited) => {
+            *BACKOFF_UNTIL.lock().unwrap() = Some(Instant::now() + StdDuration::from_secs(300));
+            stale_or_fail("rate_limited")
+        }
+        Err(LimitsFail::Error) => stale_or_fail("error"),
+        Err(LimitsFail::Expired) => json!({ "available": false, "reason": "expired" }),
+        Err(LimitsFail::NoLogin) => json!({ "available": false, "reason": "no_login" }),
+    };
+    *LIMITS_CACHE.lock().unwrap() = Some((Instant::now(), result.clone()));
     result
 }
 
