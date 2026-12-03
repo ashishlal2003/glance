@@ -17,12 +17,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Apple Silicon is cross-compiled on the (plentiful) Intel runner: GitHub's native
+          # Apple Silicon runners can sit in the queue for a long time.
           - name: macOS (Apple Silicon)
-            os: macos-latest
+            os: macos-15-intel
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
           - name: macOS (Intel)
             os: macos-15-intel
+            target: x86_64-apple-darwin
+            args: ""
           - name: Windows (untested)
             os: windows-latest
+            target: ""
+            args: ""
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -33,10 +41,13 @@ jobs:
           node-version: 20
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          key: ${{ matrix.name }}
 
       - run: npm ci
 
@@ -53,5 +64,6 @@ jobs:
             **Windows:** this build is untested.
 
             See the README for details on what the app reads and sends.
+          args: ${{ matrix.args }}
           releaseDraft: true
           prerelease: false
