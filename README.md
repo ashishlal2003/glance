@@ -4,6 +4,8 @@ A tiny menu-bar app that shows your **Claude Code** usage at a glance: session l
 
 ~3 MB. Built with [Tauri](https://tauri.app). Everything runs on your machine.
 
+![Glance: greeting pill and usage popover](docs/demo.gif)
+
 > **Unofficial.** Glance is an independent project and is not affiliated with or endorsed by Anthropic.
 
 ## What it does
