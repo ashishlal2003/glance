@@ -23,7 +23,19 @@ A tiny menu-bar app that shows your **Claude Code** usage at a glance: session l
 
 Only **Claude Code** is supported for now. Codex support is planned.
 
-Pre-built downloads are coming. Until then, build it from source (below).
+## Install
+
+**One command (macOS):**
+
+```bash
+npx glance-bar
+```
+
+It downloads the prebuilt app (about 1.5 MB) from the matching GitHub release, verifies its SHA-256 checksum, and starts it. It keeps running in the menu bar after the terminal closes. Right-click the gauge icon and tick **Launch at login** to have it start automatically. Quit it any time from that menu, or with `npx glance-bar quit`.
+
+**Or download it:** grab the `.dmg` (macOS) or installer (Windows) from the [latest release](https://github.com/ashishlal2003/glance/releases/latest). The macOS builds are not code-signed, so right-click the app and choose Open the first time. Windows builds are untested.
+
+Prefer to build it yourself? See [Build from source](#build-from-source).
 
 ## Requirements
 
