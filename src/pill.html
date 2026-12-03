@@ -31,23 +31,33 @@
   const bar = (label, x) => { const p = Math.max(0, Math.min(100, x.pct));
     return `<div class="s"><div class="t"><span>${label}</span><span>${p.toFixed(p < 10 ? 1 : 0)}%</span></div><div class="bar"><div class="fill" data-w="${p}"></div></div></div>`; };
 
-  let cachedName = null;
+  let cachedName = '';
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   window.showPill = async () => {
     const pill = $('pill');
     pill.classList.remove('on'); $('body').innerHTML = '';
-    // show the greeting immediately; stats fill in as soon as they arrive
-    $('g').textContent = greeting() + (cachedName ? ', ' + cachedName : '');
+    // greeting first, instantly; name and stats fill in as soon as they load
+    const setGreeting = () => $('g').textContent = greeting() + (cachedName ? ', ' + cachedName : '');
+    setGreeting();
     requestAnimationFrame(() => pill.classList.add('on'));
-    if (cachedName === null) {
-      try { cachedName = (await inv('get_name')) || ''; } catch (e) { cachedName = null; }
-      if (cachedName) $('g').textContent = greeting() + ', ' + cachedName;
-    }
+
+    // Right after launch or wake the network and Keychain may not be ready yet, so retry a few times.
+    const nameTask = (async () => {
+      for (let i = 0; i < 4 && !cachedName; i++) {
+        try { cachedName = (await inv('get_name')) || ''; } catch (e) {}
+        if (cachedName) setGreeting(); else await sleep(1200);
+      }
+    })();
     let limits = { available: false };
-    try { limits = await inv('get_limits'); } catch (e) {}
+    for (let i = 0; i < 4 && !limits.available; i++) {
+      try { limits = await inv('get_limits'); } catch (e) {}
+      if (!limits.available) await sleep(1200);
+    }
     $('body').innerHTML = limits.available
       ? `<div class="stats">${limits.session ? bar('Session', limits.session) : ''}${limits.week ? bar('Weekly', limits.week) : ''}</div>`
       : `<div class="sub">Claude Code</div>`;
     setTimeout(() => document.querySelectorAll('.fill').forEach(f => f.style.width = f.dataset.w + '%'), 50);
+    await nameTask;
   };
   window.hidePill = () => $('pill').classList.remove('on');
 </script>

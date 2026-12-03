@@ -328,7 +328,8 @@ fn get_usage() -> Usage {
 // ---------- real limits: only when a Claude Code CLI login exists ----------
 static LIMITS_CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
 
-fn read_cli_token() -> Option<String> {
+/// Claude Code CLI credentials: (access token, expiry in unix ms).
+fn read_cli_creds() -> Option<(String, Option<i64>)> {
     let raw: String = if cfg!(target_os = "macos") {
         let o = Command::new("security")
             .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
@@ -342,7 +343,12 @@ fn read_cli_token() -> Option<String> {
         fs::read_to_string(home()?.join(".claude").join(".credentials.json")).ok()?
     };
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
-    v["claudeAiOauth"]["accessToken"].as_str().map(String::from)
+    let o = &v["claudeAiOauth"];
+    Some((o["accessToken"].as_str()?.to_string(), o["expiresAt"].as_i64()))
+}
+
+fn read_cli_token() -> Option<String> {
+    read_cli_creds().map(|c| c.0)
 }
 
 fn fetch_json(token: &str, url: &str) -> Option<Value> {
@@ -381,6 +387,33 @@ fn get_name() -> Option<String> {
     full.split_whitespace().next().map(String::from)
 }
 
+fn compute_limits() -> Value {
+    let Some((token, expires_at)) = read_cli_creds() else {
+        return json!({ "available": false, "reason": "no_login" });
+    };
+    // Claude Code tokens last ~8h and are only refreshed when the CLI runs. We never refresh
+    // them ourselves (that could invalidate the CLI's own login), so just say so.
+    if let Some(exp) = expires_at {
+        if Utc::now().timestamp_millis() >= exp {
+            return json!({ "available": false, "reason": "expired" });
+        }
+    }
+    let Some(d) = fetch_json(&token, "https://api.anthropic.com/api/oauth/usage") else {
+        return json!({ "available": false, "reason": "error" });
+    };
+    let pick = |k: &str| -> Option<Value> {
+        let x = d.get(k)?;
+        let pct = x.get("utilization_precise").and_then(|v| v.as_f64()).or_else(|| x.get("utilization")?.as_f64())?;
+        Some(json!({ "pct": pct, "resets_at": x.get("resets_at").cloned().unwrap_or(Value::Null) }))
+    };
+    let (session, week) = (pick("five_hour"), pick("seven_day"));
+    if session.is_none() && week.is_none() {
+        // e.g. an auth error body from the API
+        return json!({ "available": false, "reason": "expired" });
+    }
+    json!({ "available": true, "session": session, "week": week })
+}
+
 #[tauri::command]
 fn get_limits() -> Value {
     if let Some((t, v)) = LIMITS_CACHE.lock().unwrap().as_ref() {
@@ -388,23 +421,12 @@ fn get_limits() -> Value {
             return v.clone();
         }
     }
-    let result = (|| {
-        let token = read_cli_token()?;
-        let d = fetch_json(&token, "https://api.anthropic.com/api/oauth/usage")?;
-        let pick = |k: &str| -> Option<Value> {
-            let x = d.get(k)?;
-            let pct = x.get("utilization_precise").and_then(|v| v.as_f64()).or_else(|| x.get("utilization")?.as_f64())?;
-            Some(json!({ "pct": pct, "resets_at": x.get("resets_at").cloned().unwrap_or(Value::Null) }))
-        };
-        let session = pick("five_hour");
-        let week = pick("seven_day");
-        if session.is_none() && week.is_none() {
-            return None;
-        }
-        Some(json!({ "available": true, "session": session, "week": week }))
-    })()
-    .unwrap_or_else(|| json!({ "available": false }));
-    *LIMITS_CACHE.lock().unwrap() = Some((Instant::now(), result.clone()));
+    let result = compute_limits();
+    // Keep a good result for the full minute; cache a failure for only ~2s so the next
+    // attempt (e.g. right after launch, before the network is up) can succeed.
+    let ok = result["available"].as_bool().unwrap_or(false);
+    let stamp = if ok { Instant::now() } else { Instant::now() - StdDuration::from_secs(58) };
+    *LIMITS_CACHE.lock().unwrap() = Some((stamp, result.clone()));
     result
 }
 

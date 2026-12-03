@@ -82,7 +82,11 @@
     const l = data.limits;
     $('limits').innerHTML = l.available
       ? `<div style="display:flex;flex-direction:column;gap:12px">${bar('Session (5h)', l.session)}${bar('Weekly', l.week)}</div>`
-      : `<div class="nolimit">Session &amp; weekly limits need a Claude Code CLI login.<br>Run <code>claude login</code> in a terminal.</div>`;
+      : `<div class="nolimit">${l.reason === 'expired'
+          ? 'Your Claude Code login has expired.<br>Run <code>claude</code> once in a terminal to refresh it.'
+          : l.reason === 'error'
+            ? "Couldn't reach Anthropic for your limits.<br>Check your connection."
+            : 'Session &amp; weekly limits need a Claude Code CLI login.<br>Run <code>claude login</code> in a terminal.'}</div>`;
     fit();
   }
   let name = null, nameTry = 0;
