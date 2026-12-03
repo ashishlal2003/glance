@@ -1,0 +1,57 @@
+name: Release
+
+# Builds Glance for macOS (Intel + Apple Silicon) and Windows when you push a version tag,
+# e.g.  git tag v0.1.0 && git push origin v0.1.0
+# The result is a DRAFT GitHub release: review it, then publish it from the Releases page.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+          - name: macOS (Intel)
+            os: macos-15-intel
+          - name: Windows (untested)
+            os: windows-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "Glance ${{ github.ref_name }}"
+          releaseBody: |
+            Tiny menu-bar app that shows your Claude Code usage. Unofficial.
+
+            **macOS:** this build is not code-signed. On first open, right-click the app and choose Open.
+            **Windows:** this build is untested.
+
+            See the README for details on what the app reads and sends.
+          releaseDraft: true
+          prerelease: false
