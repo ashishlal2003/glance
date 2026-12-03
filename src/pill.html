@@ -1,0 +1,55 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Glance Pill</title>
+<style>
+  * { box-sizing:border-box; margin:0; }
+  html,body { height:100%; background:transparent; overflow:hidden; font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:#fff; user-select:none; -webkit-user-select:none; }
+  .pill { position:absolute; top:0; left:50%; width:340px; margin-left:-170px; background:#000; border-radius:0 0 28px 28px;
+          padding:30px 22px 16px; transform:translateY(-110%) scaleX(.6); opacity:0;
+          transition:transform .55s cubic-bezier(.2,1.1,.3,1), opacity .3s; box-shadow:0 10px 30px rgba(0,0,0,.35); }
+  .pill.on { transform:translateY(0) scaleX(1); opacity:1; }
+  .g { font-size:16px; font-weight:600; letter-spacing:-.01em; text-align:center; }
+  .stats { display:flex; gap:14px; margin-top:11px; }
+  .s { flex:1; } .s .t { display:flex; justify-content:space-between; font-size:11px; color:#a8a3ab; margin-bottom:4px; font-variant-numeric:tabular-nums; }
+  .bar { height:5px; border-radius:99px; background:rgba(255,255,255,.14); overflow:hidden; }
+  .fill { height:100%; width:0; border-radius:99px; background:linear-gradient(90deg,#e0795a,#f0a46a); transition:width .9s .25s cubic-bezier(.2,.8,.2,1); }
+  .sub { text-align:center; font-size:11px; color:#a8a3ab; margin-top:6px; }
+</style>
+</head>
+<body>
+<div class="pill" id="pill">
+  <div class="g" id="g">Hello</div>
+  <div id="body"></div>
+</div>
+<script>
+  const $ = id => document.getElementById(id);
+  const inv = (...a) => window.__TAURI__.core.invoke(...a);
+  const greeting = () => { const h = new Date().getHours();
+    return h < 5 ? 'Burning the midnight oil' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'; };
+  const bar = (label, x) => { const p = Math.max(0, Math.min(100, x.pct));
+    return `<div class="s"><div class="t"><span>${label}</span><span>${p.toFixed(p < 10 ? 1 : 0)}%</span></div><div class="bar"><div class="fill" data-w="${p}"></div></div></div>`; };
+
+  let cachedName = null;
+  window.showPill = async () => {
+    const pill = $('pill');
+    pill.classList.remove('on'); $('body').innerHTML = '';
+    // show the greeting immediately; stats fill in as soon as they arrive
+    $('g').textContent = greeting() + (cachedName ? ', ' + cachedName : '');
+    requestAnimationFrame(() => pill.classList.add('on'));
+    if (cachedName === null) {
+      try { cachedName = (await inv('get_name')) || ''; } catch (e) { cachedName = null; }
+      if (cachedName) $('g').textContent = greeting() + ', ' + cachedName;
+    }
+    let limits = { available: false };
+    try { limits = await inv('get_limits'); } catch (e) {}
+    $('body').innerHTML = limits.available
+      ? `<div class="stats">${limits.session ? bar('Session', limits.session) : ''}${limits.week ? bar('Weekly', limits.week) : ''}</div>`
+      : `<div class="sub">Claude Code</div>`;
+    setTimeout(() => document.querySelectorAll('.fill').forEach(f => f.style.width = f.dataset.w + '%'), 50);
+  };
+  window.hidePill = () => $('pill').classList.remove('on');
+</script>
+</body>
+</html>

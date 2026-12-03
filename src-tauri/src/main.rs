@@ -1,0 +1,549 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use chrono::{DateTime, Duration, Local, Utc};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration as StdDuration, Instant, SystemTime};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::{AppHandle, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutoExt};
+
+#[cfg(target_os = "macos")]
+use tauri_nspanel::{tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, WebviewWindowExt};
+
+// On macOS the popover is an NSPanel so it can appear over fullscreen apps.
+#[cfg(target_os = "macos")]
+tauri_panel! {
+    panel!(GlancePanel {
+        config: {
+            can_become_key_window: true,
+            is_floating_panel: true
+        }
+    })
+    panel!(PillPanel {
+        config: {
+            can_become_key_window: false,
+            is_floating_panel: true
+        }
+    })
+    panel_event!(GlanceEvents {
+        window_did_resign_key(notification: &NSNotification) -> ()
+    })
+}
+
+fn show_popover(app: &AppHandle, w: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if let Ok(p) = app.get_webview_panel("main") {
+        p.show_and_make_key();
+        return;
+    }
+    let _ = app;
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
+/// True while the macOS lock screen / login window is up (other platforms: never).
+fn screen_locked() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    Command::new("ioreg")
+        .args(["-n", "Root", "-d1"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).replace(' ', "").contains("\"CGSSessionScreenIsLocked\"=Yes"))
+        .unwrap_or(false)
+}
+
+// ---------- notch-style greeting pill ----------
+static LAST_PILL: Mutex<Option<SystemTime>> = Mutex::new(None);
+
+fn show_pill(app: &AppHandle) {
+    *LAST_PILL.lock().unwrap() = Some(SystemTime::now());
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(w) = a.get_webview_window("pill") else { return };
+        if let (Ok(Some(m)), Ok(sz)) = (w.primary_monitor(), w.outer_size()) {
+            let x = m.position().x as f64 + (m.size().width as f64 - sz.width as f64) / 2.0;
+            let _ = w.set_position(PhysicalPosition::new(x, m.position().y as f64));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(p) = a.get_webview_panel("pill") {
+            p.show();
+        } else {
+            let _ = w.show();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = w.show();
+        let _ = w.eval("window.showPill && window.showPill()");
+    });
+    let a = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(StdDuration::from_millis(6500));
+        let b = a.clone();
+        let _ = a.run_on_main_thread(move || {
+            if let Some(w) = b.get_webview_window("pill") {
+                let _ = w.eval("window.hidePill && window.hidePill()");
+            }
+        });
+        std::thread::sleep(StdDuration::from_millis(600));
+        let c = a.clone();
+        let _ = a.run_on_main_thread(move || {
+            #[cfg(target_os = "macos")]
+            if let Ok(p) = c.get_webview_panel("pill") {
+                p.hide();
+                return;
+            }
+            if let Some(w) = c.get_webview_window("pill") {
+                let _ = w.hide();
+            }
+        });
+    });
+}
+
+fn hide_popover(app: &AppHandle, w: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if let Ok(p) = app.get_webview_panel("main") {
+        p.hide();
+        return;
+    }
+    let _ = app;
+    let _ = w.hide();
+}
+
+// ---------- pricing (USD per 1M tokens): (input, output, cache_read) ----------
+// Cache write = 1.25x input (5m TTL) or 2x input (1h TTL).
+// Ordered longest-prefix first. Unknown models are reported as "price unknown", never guessed.
+const PRICES: &[(&str, f64, f64, f64)] = &[
+    ("claude-fable-5-2", 8.0, 40.0, 0.20),
+    ("claude-mythos-5-2", 8.0, 40.0, 0.20),
+    ("claude-fable-5", 10.0, 50.0, 1.0),
+    ("claude-mythos-5", 10.0, 50.0, 1.0),
+    ("claude-opus-5-5", 4.0, 20.0, 0.20),
+    ("claude-opus-5", 5.0, 25.0, 0.50),
+    ("claude-opus-4-8", 5.0, 25.0, 0.50),
+    ("claude-opus-4-7", 5.0, 25.0, 0.50),
+    ("claude-opus-4-6", 5.0, 25.0, 0.50),
+    ("claude-opus-4-5", 5.0, 25.0, 0.50),
+    ("claude-opus-4", 15.0, 75.0, 1.50),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+    ("claude-sonnet-5", 2.0, 10.0, 0.20),
+    ("claude-sonnet-4", 3.0, 15.0, 0.30),
+    ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+    ("claude-haiku-4-5", 1.0, 5.0, 0.10),
+];
+
+fn price(model: &str) -> Option<(f64, f64, f64)> {
+    PRICES.iter().find(|p| model.starts_with(p.0)).map(|p| (p.1, p.2, p.3))
+}
+
+fn pretty_model(m: &str) -> String {
+    let s = m.trim_start_matches("claude-");
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() >= 2 {
+        let name = parts[0];
+        let ver = parts[1..].join(".");
+        let mut c = name.chars();
+        let cap = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+        format!("{} {}", cap, ver)
+    } else {
+        m.to_string()
+    }
+}
+
+#[derive(Serialize, Default, Clone)]
+struct ModelStat {
+    model: String,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    messages: u64,
+    cost: Option<f64>,
+}
+
+#[derive(Serialize, Default)]
+struct Period {
+    models: Vec<ModelStat>,
+    total_tokens: u64,
+    total_cost: f64,
+    messages: u64,
+    has_unpriced: bool,
+}
+
+#[derive(Serialize, Default)]
+struct Usage {
+    today: Period,
+    week: Period,
+    month: Period,
+}
+
+struct Rec {
+    ts: DateTime<Utc>,
+    model: String,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    w5m: u64,
+    w1h: u64,
+}
+
+fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>, cutoff: SystemTime) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_jsonl(&p, out, cutoff);
+        } else if p.extension().map_or(false, |x| x == "jsonl") {
+            if e.metadata().and_then(|m| m.modified()).map_or(false, |m| m >= cutoff) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+}
+
+fn build_period(recs: &[&Rec]) -> Period {
+    let mut by: HashMap<String, ModelStat> = HashMap::new();
+    for r in recs {
+        let s = by.entry(r.model.clone()).or_insert_with(|| ModelStat { model: r.model.clone(), ..Default::default() });
+        s.input += r.input;
+        s.output += r.output;
+        s.cache_read += r.cache_read;
+        s.cache_write += r.w5m + r.w1h;
+        s.messages += 1;
+        if let Some((pi, po, pr)) = price(&r.model) {
+            let c = (r.input as f64 * pi
+                + r.output as f64 * po
+                + r.cache_read as f64 * pr
+                + r.w5m as f64 * pi * 1.25
+                + r.w1h as f64 * pi * 2.0)
+                / 1e6;
+            s.cost = Some(s.cost.unwrap_or(0.0) + c);
+        }
+    }
+    let mut models: Vec<ModelStat> = by.into_values().collect();
+    models.sort_by(|a, b| {
+        b.cost.unwrap_or(0.0).partial_cmp(&a.cost.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut p = Period::default();
+    for m in &mut models {
+        p.total_tokens += m.input + m.output + m.cache_read + m.cache_write;
+        p.messages += m.messages;
+        match m.cost {
+            Some(c) => p.total_cost += c,
+            None => p.has_unpriced = true,
+        }
+        m.model = pretty_model(&m.model);
+    }
+    p.models = models;
+    p
+}
+
+#[tauri::command]
+fn get_usage() -> Usage {
+    let Some(home) = home() else { return Usage::default() };
+    let root = home.join(".claude").join("projects");
+    let cutoff = SystemTime::now() - StdDuration::from_secs(32 * 24 * 3600);
+    let mut files = vec![];
+    collect_jsonl(&root, &mut files, cutoff);
+
+    let now = Utc::now();
+    let week_ago = now - Duration::days(7);
+    let month_ago = now - Duration::days(30);
+    let today_start = Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| d.and_local_timezone(Local).single())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or(now - Duration::hours(24));
+
+    // Claude Code logs the same API response several times while streaming;
+    // keep the final (largest output) copy per message id + request id.
+    let mut best: HashMap<String, Rec> = HashMap::new();
+    let mut anon = 0u64;
+    for f in files {
+        let Ok(text) = fs::read_to_string(&f) else { continue };
+        for line in text.lines() {
+            if !line.contains("\"usage\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let Some(ts) = v["timestamp"].as_str().and_then(|s| s.parse::<DateTime<Utc>>().ok()) else { continue };
+            if ts < month_ago {
+                continue;
+            }
+            let m = &v["message"];
+            let u = &m["usage"];
+            let model = m["model"].as_str().unwrap_or("");
+            if !u.is_object() || model.is_empty() || model.starts_with('<') {
+                continue;
+            }
+            let n = |x: &Value| x.as_u64().unwrap_or(0);
+            let cc = &u["cache_creation"];
+            let (w5m, w1h) = if cc.is_object() {
+                (n(&cc["ephemeral_5m_input_tokens"]), n(&cc["ephemeral_1h_input_tokens"]))
+            } else {
+                (n(&u["cache_creation_input_tokens"]), 0)
+            };
+            let rec = Rec {
+                ts,
+                model: model.to_string(),
+                input: n(&u["input_tokens"]),
+                output: n(&u["output_tokens"]),
+                cache_read: n(&u["cache_read_input_tokens"]),
+                w5m,
+                w1h,
+            };
+            let id = m["id"].as_str().unwrap_or("");
+            let key = if id.is_empty() {
+                anon += 1;
+                format!("anon{}", anon)
+            } else {
+                format!("{}:{}", id, v["requestId"].as_str().unwrap_or(""))
+            };
+            match best.get(&key) {
+                Some(old) if old.output >= rec.output => {}
+                _ => {
+                    best.insert(key, rec);
+                }
+            }
+        }
+    }
+    let all: Vec<&Rec> = best.values().collect();
+    let today: Vec<&Rec> = all.iter().copied().filter(|r| r.ts >= today_start).collect();
+    let week: Vec<&Rec> = all.iter().copied().filter(|r| r.ts >= week_ago).collect();
+    Usage { today: build_period(&today), week: build_period(&week), month: build_period(&all) }
+}
+
+// ---------- real limits: only when a Claude Code CLI login exists ----------
+static LIMITS_CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+
+fn read_cli_token() -> Option<String> {
+    let raw: String = if cfg!(target_os = "macos") {
+        let o = Command::new("security")
+            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&o.stdout).to_string()
+    } else {
+        fs::read_to_string(home()?.join(".claude").join(".credentials.json")).ok()?
+    };
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    v["claudeAiOauth"]["accessToken"].as_str().map(String::from)
+}
+
+fn fetch_json(token: &str, url: &str) -> Option<Value> {
+    // token goes to curl via stdin config so it never appears in the process list
+    let mut child = Command::new("curl")
+        .args(["-s", "-m", "10", "--config", "-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let cfg = format!(
+        "header = \"Authorization: Bearer {}\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\nheader = \"User-Agent: claude-glance\"\n",
+        token
+    );
+    child.stdin.take()?.write_all(cfg.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Greeting name comes from the Claude account itself (None if the account has no name set).
+#[tauri::command]
+fn fit_height(app: AppHandle, height: f64) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_size(tauri::LogicalSize::new(340.0, height.clamp(120.0, 640.0)));
+    }
+}
+
+#[tauri::command]
+fn get_name() -> Option<String> {
+    let token = read_cli_token()?;
+    let d = fetch_json(&token, "https://api.anthropic.com/api/oauth/profile")?;
+    let a = &d["account"];
+    let full = a["display_name"].as_str().filter(|s| !s.trim().is_empty())
+        .or_else(|| a["full_name"].as_str().filter(|s| !s.trim().is_empty()))?;
+    full.split_whitespace().next().map(String::from)
+}
+
+#[tauri::command]
+fn get_limits() -> Value {
+    if let Some((t, v)) = LIMITS_CACHE.lock().unwrap().as_ref() {
+        if t.elapsed() < StdDuration::from_secs(60) {
+            return v.clone();
+        }
+    }
+    let result = (|| {
+        let token = read_cli_token()?;
+        let d = fetch_json(&token, "https://api.anthropic.com/api/oauth/usage")?;
+        let pick = |k: &str| -> Option<Value> {
+            let x = d.get(k)?;
+            let pct = x.get("utilization_precise").and_then(|v| v.as_f64()).or_else(|| x.get("utilization")?.as_f64())?;
+            Some(json!({ "pct": pct, "resets_at": x.get("resets_at").cloned().unwrap_or(Value::Null) }))
+        };
+        let session = pick("five_hour");
+        let week = pick("seven_day");
+        if session.is_none() && week.is_none() {
+            return None;
+        }
+        Some(json!({ "available": true, "session": session, "week": week }))
+    })()
+    .unwrap_or_else(|| json!({ "available": false }));
+    *LIMITS_CACHE.lock().unwrap() = Some((Instant::now(), result.clone()));
+    result
+}
+
+fn main() {
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+    builder
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .invoke_handler(tauri::generate_handler![get_usage, get_limits, get_name, fit_height])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            #[cfg(target_os = "macos")]
+            {
+                let window = app.get_webview_window("main").expect("main window");
+                let panel = window.to_panel::<GlancePanel>().expect("panel");
+                panel.set_level(PanelLevel::Floating.value());
+                panel
+                    .add_style_mask(StyleMask::empty().nonactivating_panel().into())
+                    .expect("non-activating panel");
+                panel.set_collection_behavior(
+                    CollectionBehavior::new().full_screen_auxiliary().can_join_all_spaces().into(),
+                );
+                let handler = GlanceEvents::new();
+                let handle = app.handle().clone();
+                handler.window_did_resign_key(move |_| {
+                    if let Ok(p) = handle.get_webview_panel("main") {
+                        p.hide();
+                    }
+                });
+                panel.set_event_handler(Some(handler.as_ref()));
+
+                // greeting pill: floats above the menu bar, never takes focus or clicks
+                let pill = app.get_webview_window("pill").expect("pill window");
+                let pp = pill.to_panel::<PillPanel>().expect("pill panel");
+                pp.set_level(25);
+                pp.add_style_mask(StyleMask::empty().nonactivating_panel().into())
+                    .expect("non-activating pill");
+                pp.set_collection_behavior(
+                    CollectionBehavior::new().full_screen_auxiliary().can_join_all_spaces().into(),
+                );
+                let _ = pill.set_ignore_cursor_events(true);
+            }
+
+            let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
+            let auto_item = CheckMenuItem::with_id(app, "autostart", "Launch at login", true, auto_on, None::<&str>)?;
+            let greet_item = MenuItem::with_id(app, "greet", "Show greeting", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Glance", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&greet_item, &auto_item, &sep, &quit_item])?;
+            let auto_for_handler = auto_item.clone();
+
+            let icon = app.default_window_icon().cloned().expect("icon");
+            TrayIconBuilder::new()
+                .icon(icon)
+                .tooltip("Glance")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "quit" => app.exit(0),
+                    "greet" => show_pill(app),
+                    "autostart" => {
+                        let m = app.autolaunch();
+                        if m.is_enabled().unwrap_or(false) {
+                            let _ = m.disable();
+                        } else {
+                            let _ = m.enable();
+                        }
+                        let _ = auto_for_handler.set_checked(m.is_enabled().unwrap_or(false));
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        rect,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            if w.is_visible().unwrap_or(false) {
+                                hide_popover(app, &w);
+                            } else {
+                                let scale = w.scale_factor().unwrap_or(1.0);
+                                let pos = rect.position.to_physical::<f64>(scale);
+                                let size = rect.size.to_physical::<f64>(scale);
+                                let win_w = w.outer_size().map(|s| s.width as f64).unwrap_or(340.0);
+                                let x = pos.x + size.width / 2.0 - win_w / 2.0;
+                                let y = pos.y + size.height + 6.0 * scale;
+                                let _ = w.set_position(PhysicalPosition::new(x.max(0.0), y));
+                                show_popover(app, &w);
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+
+            // greet on launch, and again once you are back and unlocked after sleep/lock
+            let h = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(StdDuration::from_millis(1500));
+                show_pill(&h);
+                let mut last = SystemTime::now();
+                let mut was_locked = false;
+                loop {
+                    std::thread::sleep(StdDuration::from_millis(400));
+                    let now = SystemTime::now();
+                    let gap = now.duration_since(last).unwrap_or_default();
+                    last = now;
+                    let locked = screen_locked();
+                    let woke = gap > StdDuration::from_secs(3); // a 0.4s timer that jumps means we were asleep
+                    let unlocked_now = was_locked && !locked;
+                    was_locked = locked;
+                    if (unlocked_now || woke) && !locked {
+                        let recent = LAST_PILL
+                            .lock()
+                            .unwrap()
+                            .and_then(|t| t.elapsed().ok())
+                            .map_or(false, |e| e < StdDuration::from_secs(8));
+                        if !recent {
+                            std::thread::sleep(StdDuration::from_millis(100));
+                            show_pill(&h);
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(false) = event {
+                if window.label() == "main" {
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Glance");
+}

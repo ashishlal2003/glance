@@ -1,0 +1,102 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Glance</title>
+<style>
+  :root { --bg: rgba(24,22,28,.82); --fg:#f4f1ee; --mute:#a39ea6; --track:rgba(255,255,255,.09); }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: rgba(250,248,246,.86); --fg:#211f24; --mute:#7b767e; --track:rgba(0,0,0,.08); }
+  }
+  * { box-sizing:border-box; margin:0; user-select:none; -webkit-user-select:none; }
+  html,body { background:transparent; font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:var(--fg); }
+  .card { padding:18px; border-radius:16px; background:var(--bg);
+          backdrop-filter:blur(30px) saturate(1.6); -webkit-backdrop-filter:blur(30px) saturate(1.6);
+          border:1px solid rgba(255,255,255,.12); display:flex; flex-direction:column; gap:14px; overflow:hidden; }
+  h1 { font-size:19px; font-weight:600; letter-spacing:-.01em; }
+  .tool { display:inline-block; font-size:11px; padding:2px 8px; border-radius:99px; background:var(--track); color:var(--mute); margin-top:4px; }
+  .row .top { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px; }
+  .label { font-weight:500; } .val { color:var(--mute); font-variant-numeric:tabular-nums; }
+  .bar { height:8px; border-radius:99px; background:var(--track); overflow:hidden; }
+  .fill { height:100%; width:0; border-radius:99px; background:linear-gradient(90deg,#e0795a,#f0a46a); transition:width .6s cubic-bezier(.2,.8,.2,1); }
+  .hint { color:var(--mute); font-size:11px; margin-top:4px; }
+  .nolimit { background:var(--track); border-radius:12px; padding:10px 12px; color:var(--mute); font-size:12px; line-height:1.4; }
+  code { font-family:ui-monospace,Menlo,monospace; color:var(--fg); }
+  .tabs { display:flex; gap:6px; }
+  .tab { flex:1; text-align:center; padding:5px 0; border-radius:8px; background:var(--track); color:var(--mute); cursor:pointer; font-size:12px; }
+  .tab.on { background:var(--fg); color:var(--bg); font-weight:600; }
+  .total { display:flex; justify-content:space-between; align-items:baseline; }
+  .total b { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .total span { color:var(--mute); font-size:12px; }
+  .models { display:flex; flex-direction:column; gap:7px; max-height:230px; overflow:auto; }
+  .m { display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; }
+  .m .n { font-weight:500; } .m .t { color:var(--mute); font-size:11px; display:block; }
+  .m .c { text-align:right; font-weight:500; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div><h1 id="greet">Hello</h1><span class="tool">Claude Code</span></div>
+  <div id="limits"></div>
+  <div class="tabs"><div class="tab on" data-p="today">Today</div><div class="tab" data-p="week">7 days</div><div class="tab" data-p="month">30 days</div></div>
+  <div class="total"><b id="cost">–</b><span id="tok"></span></div>
+  <div class="models" id="models"></div>
+</div>
+<script>
+  const $ = id => document.getElementById(id);
+  const fmt = n => n >= 1e9 ? (n/1e9).toFixed(2)+'B' : n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'K' : String(n);
+  const usd = n => '$' + (n >= 100 ? n.toFixed(0) : n.toFixed(2));
+  const greeting = () => { const h = new Date().getHours();
+    return h < 5 ? 'Burning the midnight oil' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'; };
+  const until = iso => { if (!iso) return ''; const m = Math.max(0, Math.round((new Date(iso) - Date.now())/60000));
+    return m >= 1440 ? `Resets in ${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h` : `Resets in ${Math.floor(m/60)}h ${m%60}m`; };
+  let period = 'today', data = null;
+
+  document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+    period = t.dataset.p;
+    document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t));
+    render();
+  });
+
+  function bar(label, x) {
+    if (!x) return '';
+    const p = Math.max(0, Math.min(100, x.pct));
+    return `<div class="row"><div class="top"><span class="label">${label}</span><span class="val">${p.toFixed(p < 10 ? 1 : 0)}%</span></div>
+      <div class="bar"><div class="fill" style="width:${p}%"></div></div><div class="hint">${until(x.resets_at)}</div></div>`;
+  }
+  function fit() {
+    requestAnimationFrame(() => {
+      const c = document.querySelector('.card');
+      try { window.__TAURI__.core.invoke('fit_height', { height: Math.ceil(c.getBoundingClientRect().height) + 2 }); } catch (e) {}
+    });
+  }
+  function render() {
+    if (!data) return;
+    const p = data.usage[period];
+    $('cost').textContent = usd(p.total_cost) + (p.has_unpriced ? '+' : '');
+    $('tok').textContent = fmt(p.total_tokens) + ' tokens · ' + p.messages + ' msgs';
+    $('models').innerHTML = p.models.map(m => `<div class="m"><div><span class="n">${m.model}</span>
+      <span class="t">${fmt(m.input + m.cache_read + m.cache_write)} in · ${fmt(m.output)} out</span></div>
+      <div class="c">${m.cost == null ? 'price n/a' : usd(m.cost)}</div></div>`).join('') || '<div class="hint">No usage yet</div>';
+    const l = data.limits;
+    $('limits').innerHTML = l.available
+      ? `<div style="display:flex;flex-direction:column;gap:12px">${bar('Session (5h)', l.session)}${bar('Weekly', l.week)}</div>`
+      : `<div class="nolimit">Session &amp; weekly limits need a Claude Code CLI login.<br>Run <code>claude login</code> in a terminal.</div>`;
+    fit();
+  }
+  let name = null, nameTry = 0;
+  async function refresh() {
+    try {
+      const inv = window.__TAURI__.core.invoke;
+      if (name === null || (name === '' && Date.now() - nameTry > 300000)) { nameTry = Date.now(); name = (await inv('get_name')) || ''; }
+      $('greet').textContent = greeting() + (name ? ', ' + name : '');
+      const [usage, limits] = await Promise.all([inv('get_usage'), inv('get_limits')]);
+      data = { usage, limits }; render();
+    } catch (e) {}
+  }
+  refresh(); setInterval(refresh, 30000);
+  window.addEventListener('focus', refresh);
+</script>
+</body>
+</html>
