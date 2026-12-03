@@ -78,7 +78,7 @@
     $('tok').textContent = fmt(p.total_tokens) + ' tokens · ' + p.messages + ' msgs';
     $('models').innerHTML = p.models.map(m => `<div class="m"><div><span class="n">${m.model}</span>
       <span class="t">${fmt(m.input + m.cache_read + m.cache_write)} in · ${fmt(m.output)} out</span></div>
-      <div class="c">${m.cost == null ? 'price n/a' : usd(m.cost)}</div></div>`).join('') || '<div class="hint">No usage yet</div>';
+      <div class="c">${m.cost == null ? 'price n/a' : usd(m.cost)}</div></div>`).join('') || '<div class="hint">No Claude Code activity in this period</div>';
     const l = data.limits;
     $('limits').innerHTML = l.available
       ? `<div style="display:flex;flex-direction:column;gap:12px">${bar('Session (5h)', l.session)}${bar('Weekly', l.week)}</div>`

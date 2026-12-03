@@ -455,18 +455,24 @@ fn main() {
             let auto_item = CheckMenuItem::with_id(app, "autostart", "Launch at login", true, auto_on, None::<&str>)?;
             let greet_item = MenuItem::with_id(app, "greet", "Show greeting", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Glance", true, None::<&str>)?;
+            let restart_item = MenuItem::with_id(app, "restart", "Restart", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&greet_item, &auto_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(app, &[&greet_item, &auto_item, &sep, &restart_item, &quit_item])?;
             let auto_for_handler = auto_item.clone();
 
-            let icon = app.default_window_icon().cloned().expect("icon");
-            TrayIconBuilder::new()
-                .icon(icon)
+            // macOS: monochrome template glyph that adapts to light/dark menu bars; elsewhere: the colour icon
+            let builder = TrayIconBuilder::new();
+            #[cfg(target_os = "macos")]
+            let builder = builder.icon_templated(tauri::include_image!("icons/tray.png"));
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.icon(app.default_window_icon().cloned().expect("icon"));
+            let _tray = builder
                 .tooltip("Glance")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "quit" => app.exit(0),
+                    "restart" => app.restart(),
                     "greet" => show_pill(app),
                     "autostart" => {
                         let m = app.autolaunch();
@@ -505,6 +511,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            let _ = &_tray;
 
             // greet on launch, and again once you are back and unlocked after sleep/lock
             let h = app.handle().clone();
