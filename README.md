@@ -13,7 +13,7 @@ A tiny menu-bar app that shows your **Claude Code** usage at a glance: session l
 - **Greeting pill:** a notch-style pill drops from the top of your screen when Glance starts and every time you unlock your Mac. It shows "Good morning, *name*" plus your session and weekly usage.
 - **Session and weekly limits:** real percentages and reset timers, taken from Anthropic's own usage data (not estimates).
 - **Tokens and cost per model:** Today, 7 days and 30 days, with input, output and cache tokens broken out per model.
-- **Stays out of the way:** lives in the menu bar, no Dock icon. Opens over fullscreen apps. Right-click for *Show greeting*, *Launch at login*, *Restart* and *Quit*.
+- **Stays out of the way:** lives in the menu bar, no Dock icon. Opens over fullscreen apps. Right-click for *Show greeting*, *Launch at login*, *Auto-refresh Claude login*, *Restart* and *Quit*.
 
 ## Status
 
@@ -64,6 +64,7 @@ Glance has no server, no account and no analytics.
 
 - **Usage and cost** come from the Claude Code logs already on your disk (`~/.claude/projects/**/*.jsonl`). Claude Code writes the same response to the logs more than once while streaming, so Glance counts each response once. Cost is calculated from per-model prices and is an **API-equivalent estimate**, not your bill (on a subscription you pay a flat fee).
 - **Limits and your name** need your Claude Code login token. Glance reads it from the macOS Keychain (item `Claude Code-credentials`) and sends it to `api.anthropic.com`, to the `/api/oauth/usage` and `/api/oauth/profile` endpoints, via `curl`. The token is passed over stdin so it never appears in the process list, and it is never stored or sent anywhere else. On Windows the token location is `~/.claude/.credentials.json`; this is untested.
+- **Keeping your login fresh.** Claude Code's access token lasts about 8 hours and is only renewed when the CLI makes a request. If Glance finds it expired, it asks the CLI itself to make one tiny request (`claude -p "ok" --model haiku`, a few tokens), which renews the login. Glance never touches the token itself, tries at most once every 30 minutes, and you can switch it off with *Auto-refresh Claude login* in the right-click menu. It needs the `claude` command installed; if the long-lived login behind it has expired too, run `claude login`.
 - **These endpoints are undocumented.** Anthropic can change them at any time. If they stop working, Glance falls back to the "log in with the CLI" message instead of showing wrong numbers.
 
 ## Known limitations

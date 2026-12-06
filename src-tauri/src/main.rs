@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration as StdDuration, Instant, SystemTime};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -435,6 +436,112 @@ fn compute_limits() -> Result<Value, LimitsFail> {
     Ok(json!({ "available": true, "session": session, "week": week }))
 }
 
+// ---------- keeping the Claude Code login fresh ----------
+// Claude Code's access token lasts ~8h and is only renewed when the CLI makes a request. When we
+// see it has expired, we ask the CLI itself to make one tiny request (it renews and stores the
+// token safely). We never touch the token ourselves. Opt out from the menu; at most one try / 30 min.
+static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_REFRESH_TRY: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn glance_dir() -> PathBuf {
+    home().unwrap_or_default().join(".glance")
+}
+
+fn auto_refresh_enabled() -> bool {
+    !glance_dir().join("auto-refresh-off").exists()
+}
+
+fn set_auto_refresh(on: bool) {
+    let marker = glance_dir().join("auto-refresh-off");
+    if on {
+        let _ = fs::remove_file(marker);
+    } else {
+        let _ = fs::create_dir_all(glance_dir());
+        let _ = fs::write(marker, "");
+    }
+}
+
+fn find_claude() -> Option<PathBuf> {
+    let h = home()?;
+    let mut candidates = vec![
+        h.join(".local/bin/claude"),
+        h.join(".claude/local/claude"),
+        h.join(".npm-global/bin/claude"),
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ];
+    if cfg!(target_os = "windows") {
+        candidates.push(h.join(".local/bin/claude.exe"));
+        candidates.push(h.join("AppData/Roaming/npm/claude.cmd"));
+    }
+    if let Some(c) = candidates.into_iter().find(|c| c.exists()) {
+        return Some(c);
+    }
+    // menu-bar apps get a minimal PATH; ask a login shell where the CLI lives
+    if cfg!(target_os = "macos") {
+        let o = Command::new("/bin/zsh").args(["-lc", "command -v claude"]).output().ok()?;
+        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if o.status.success() && !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
+/// Starts a background refresh if allowed. Returns true if one is running (or just started).
+fn start_refresh() -> bool {
+    if !auto_refresh_enabled() {
+        return false;
+    }
+    if REFRESH_IN_FLIGHT.load(Ordering::SeqCst) {
+        return true;
+    }
+    if let Some(t) = *LAST_REFRESH_TRY.lock().unwrap() {
+        if t.elapsed() < StdDuration::from_secs(30 * 60) {
+            return false;
+        }
+    }
+    let Some(claude) = find_claude() else { return false };
+    if REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    *LAST_REFRESH_TRY.lock().unwrap() = Some(Instant::now());
+    std::thread::spawn(move || {
+        let path_env = format!(
+            "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
+            home().map(|h| h.join(".local/bin").display().to_string()).unwrap_or_default(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let child = Command::new(&claude)
+            .args(["-p", "ok", "--model", "haiku", "--no-session-persistence", "--tools", "", "--disable-slash-commands"])
+            .env("PATH", path_env)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            let start = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if start.elapsed() > StdDuration::from_secs(90) => {
+                        let _ = child.kill();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(StdDuration::from_millis(500)),
+                    Err(_) => break,
+                }
+            }
+        }
+        // whatever happened, forget cached failures so the next look re-reads the login
+        *LIMITS_CACHE.lock().unwrap() = None;
+        *BACKOFF_UNTIL.lock().unwrap() = None;
+        REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+    true
+}
+
 static LIMITS_CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
 static LAST_GOOD: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
 static BACKOFF_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -479,7 +586,13 @@ fn get_limits() -> Value {
             stale_or_fail("rate_limited")
         }
         Err(LimitsFail::Error) => stale_or_fail("error"),
-        Err(LimitsFail::Expired) => json!({ "available": false, "reason": "expired" }),
+        Err(LimitsFail::Expired) => {
+            if start_refresh() {
+                json!({ "available": false, "reason": "refreshing" })
+            } else {
+                json!({ "available": false, "reason": "expired" })
+            }
+        }
         Err(LimitsFail::NoLogin) => json!({ "available": false, "reason": "no_login" }),
     };
     *LIMITS_CACHE.lock().unwrap() = Some((Instant::now(), result.clone()));
@@ -533,9 +646,11 @@ fn main() {
             let auto_item = CheckMenuItem::with_id(app, "autostart", "Launch at login", true, auto_on, None::<&str>)?;
             let greet_item = MenuItem::with_id(app, "greet", "Show greeting", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Glance", true, None::<&str>)?;
+            let refresh_item = CheckMenuItem::with_id(app, "autorefresh", "Auto-refresh Claude login", true, auto_refresh_enabled(), None::<&str>)?;
+            let refresh_for_handler = refresh_item.clone();
             let restart_item = MenuItem::with_id(app, "restart", "Restart", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&greet_item, &auto_item, &sep, &restart_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&greet_item, &auto_item, &refresh_item, &sep, &restart_item, &quit_item])?;
             let auto_for_handler = auto_item.clone();
 
             // macOS: monochrome template glyph that adapts to light/dark menu bars; elsewhere: the colour icon
@@ -551,6 +666,10 @@ fn main() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "quit" => app.exit(0),
                     "restart" => app.restart(),
+                    "autorefresh" => {
+                        set_auto_refresh(!auto_refresh_enabled());
+                        let _ = refresh_for_handler.set_checked(auto_refresh_enabled());
+                    }
                     "greet" => show_pill(app),
                     "autostart" => {
                         let m = app.autolaunch();
@@ -631,4 +750,30 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Glance");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Manual check (spends one tiny CLI request): `cargo test refresh_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn refresh_smoke() {
+        let c = find_claude();
+        println!("claude found at: {:?}", c);
+        assert!(c.is_some());
+        *LAST_REFRESH_TRY.lock().unwrap() = None; // skip the cooldown for the test
+        assert!(start_refresh());
+        let t = Instant::now();
+        while REFRESH_IN_FLIGHT.load(Ordering::SeqCst) && t.elapsed() < StdDuration::from_secs(100) {
+            std::thread::sleep(StdDuration::from_millis(300));
+        }
+        println!("refresh finished in {:?}", t.elapsed());
+        assert!(!REFRESH_IN_FLIGHT.load(Ordering::SeqCst));
+        let (_, exp) = read_cli_creds().expect("creds");
+        let left_min = (exp.unwrap() - Utc::now().timestamp_millis()) / 60000;
+        println!("access token minutes left: {}", left_min);
+        assert!(left_min > 60);
+    }
 }

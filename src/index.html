@@ -87,7 +87,9 @@
     const ago = s => s < 90 ? 'just now' : Math.round(s / 60) + ' min ago';
     $('limits').innerHTML = l.available
       ? `<div style="display:flex;flex-direction:column;gap:12px">${bar('Session (5h)', l.session)}${bar('Weekly', l.week)}${l.stale ? `<div class="hint">Anthropic is rate-limiting lookups. Showing numbers from ${ago(l.age_secs)}.</div>` : ''}</div>`
-      : `<div class="nolimit">${l.reason === 'expired'
+      : `<div class="nolimit">${l.reason === 'refreshing'
+          ? 'Refreshing your Claude login&hellip;<br>Your limits will appear in a moment.'
+          : l.reason === 'expired'
           ? 'Your Claude Code login has expired.<br>Run <code>claude</code> once in a terminal to refresh it.'
           : l.reason === 'rate_limited'
             ? 'Anthropic is rate-limiting usage lookups.<br>Glance will try again in a few minutes.'
@@ -104,6 +106,7 @@
       $('greet').textContent = greeting() + (name ? ', ' + name : '');
       const [usage, limits] = await Promise.all([inv('get_usage'), inv('get_limits')]);
       data = { usage, limits }; render();
+      if (limits.reason === 'refreshing') setTimeout(refresh, 6000);
     } catch (e) {}
   }
   refresh(); setInterval(refresh, 30000);

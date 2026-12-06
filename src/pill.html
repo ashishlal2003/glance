@@ -55,7 +55,7 @@
     }
     $('body').innerHTML = limits.available
       ? `<div class="stats">${limits.session ? bar('Session', limits.session) : ''}${limits.week ? bar('Weekly', limits.week) : ''}</div>`
-      : `<div class="sub">Claude Code</div>`;
+      : `<div class="sub">${limits.reason === 'refreshing' ? 'Refreshing login&hellip;' : 'Claude Code'}</div>`;
     setTimeout(() => document.querySelectorAll('.fill').forEach(f => f.style.width = f.dataset.w + '%'), 50);
     await nameTask;
   };
