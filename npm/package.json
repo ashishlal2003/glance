@@ -1,6 +1,6 @@
 {
   "name": "glance-bar",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Tiny menu-bar app that shows your Claude Code usage and limits. Unofficial.",
   "bin": {
     "glance-bar": "bin/glance.js",
