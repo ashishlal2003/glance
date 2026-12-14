@@ -642,6 +642,12 @@ fn main() {
                 let _ = pill.set_ignore_cursor_events(true);
             }
 
+            // If "Launch at login" is on, re-point the login entry at this copy of the app. That
+            // repairs it after the app is upgraded or moved. Skipped in dev builds so a debug binary
+            // is never registered.
+            if !cfg!(debug_assertions) && app.autolaunch().is_enabled().unwrap_or(false) {
+                let _ = app.autolaunch().enable();
+            }
             let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
             let auto_item = CheckMenuItem::with_id(app, "autostart", "Launch at login", true, auto_on, None::<&str>)?;
             let greet_item = MenuItem::with_id(app, "greet", "Show greeting", true, None::<&str>)?;
