@@ -642,11 +642,30 @@ fn main() {
                 let _ = pill.set_ignore_cursor_events(true);
             }
 
-            // If "Launch at login" is on, re-point the login entry at this copy of the app. That
-            // repairs it after the app is upgraded or moved. Skipped in dev builds so a debug binary
-            // is never registered.
+            // Repair a broken "Launch at login" entry (e.g. its target app was moved or replaced).
+            // Conservative on purpose: only when the registered target no longer exists, never from
+            // a disk image / temporary location, and never in dev builds.
+            #[cfg(target_os = "macos")]
             if !cfg!(debug_assertions) && app.autolaunch().is_enabled().unwrap_or(false) {
-                let _ = app.autolaunch().enable();
+                let here_ok = std::env::current_exe()
+                    .map(|e| {
+                        let p = e.display().to_string();
+                        !(p.starts_with("/Volumes/") || p.contains("/AppTranslocation/") || p.starts_with("/private/var/") || p.starts_with("/tmp/") || p.starts_with("/private/tmp/"))
+                    })
+                    .unwrap_or(false);
+                let target_missing = home()
+                    .map(|h| h.join("Library/LaunchAgents/Glance.plist"))
+                    .and_then(|plist| {
+                        Command::new("/usr/bin/plutil")
+                            .args(["-extract", "ProgramArguments.0", "raw", &plist.display().to_string()])
+                            .output()
+                            .ok()
+                    })
+                    .map(|o| !o.status.success() || !Path::new(String::from_utf8_lossy(&o.stdout).trim()).exists())
+                    .unwrap_or(false);
+                if here_ok && target_missing {
+                    let _ = app.autolaunch().enable();
+                }
             }
             let auto_on = app.autolaunch().is_enabled().unwrap_or(false);
             let auto_item = CheckMenuItem::with_id(app, "autostart", "Launch at login", true, auto_on, None::<&str>)?;
